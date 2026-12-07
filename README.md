@@ -78,7 +78,7 @@ words from your machine. Teardown runs in reverse order and keeps data unless gi
 | --- | --- | --- |
 | `SSH_PORT` (19225) | SSH | public, keys only, fail2ban |
 | 80 / 443 | nginx: ACME, `/healthz`, `/status`, `/metrics` (and n8n) | public |
-| `PGBOUNCER_PUBLIC_PORT` (28433) → 6432 | PgBouncer — what apps connect to | public, TLS + SCRAM, fail2ban, optional allow-list |
+| `PGBOUNCER_PUBLIC_PORT` (28433) → 6432 | PgBouncer — what apps connect to | public over IPv4 only (IPv6 gets a TCP reset, so clients fall back at once), TLS + SCRAM, fail2ban, optional allow-list |
 | `PG_DIRECT_PORT` (28432) → 5432 | Postgres direct | loopback (SSH tunnel) unless `PG_DIRECT_BIND` says otherwise |
 | `HEALTH_PORT` (28480), `N8N_PORT` (28567) | health service, n8n | loopback, behind nginx |
 | `OBJECTS_S3_PORT` (28490), `OBJECTS_ADMIN_PORT` (28491) | Garage's S3 API (behind nginx on `OBJECTS_FQDN`), its admin API | loopback |

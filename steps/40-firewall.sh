@@ -94,6 +94,10 @@ EOF
 		tcp dport { 80, 443 } accept
 EOF
   [[ -n "$extra" ]] && printf '\t\ttcp dport { %s } accept\n' "$extra"
+  # Docker publishes the database ports on IPv4 only, but the host name has an AAAA too. A
+  # silent drop leaves dual-stack clients waiting on IPv6; a reset makes them fall back to
+  # IPv4 at once. Published (DNAT'd) traffic never reaches this chain, so this can't block it.
+  [[ -n "$db_ports" ]] && printf '\t\tmeta nfproto ipv6 tcp dport { %s } reject with tcp reset\n' "$db_ports"
   cat <<EOF
 		limit rate 5/minute log prefix "[nftables] drop: " level info
 	}
