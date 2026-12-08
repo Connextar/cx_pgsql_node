@@ -20,7 +20,9 @@ export function createPools(cfg, onPoolError) {
     user: cfg.pg.user,
     password: cfg.pg.password,
     max: 2,
-    idleTimeoutMillis: 30_000,
+    // Longer than the 30 s between Docker's health checks, so the probe reuses its session instead of
+    // logging in again (a new backend each time) on every report.
+    idleTimeoutMillis: 120_000,
     connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
     query_timeout: QUERY_TIMEOUT_MS,
     keepAlive: true,
@@ -177,17 +179,64 @@ const SQL = {
     FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
     WHERE e.extname = 'pg_stat_statements'`,
 
+  // Ranked without the query texts. The view (showtext = true) reads the text of every entry, 8.8 MB for 4,900
+  // entries once AltEd's ORM queries filled it, into one result over work_mem: a 10 MB temporary file on every
+  // report. Without texts it is the counters only (10 ms, nothing on disk); the 15 texts come from
+  // statementTexts, and only for statements not already cached.
   statements: (schema) => `
-    SELECT d.datname, r.rolname, s.queryid::text AS queryid,
+    SELECT d.datname, r.rolname, s.dbid::text AS dbid, s.userid::text AS userid, s.queryid::text AS queryid,
            s.calls, s.total_exec_time, s.mean_exec_time, s.rows,
-           s.shared_blks_hit, s.shared_blks_read,
-           left(s.query, 1000) AS query
-    FROM "${schema.replace(/"/g, '""')}".pg_stat_statements s
+           s.shared_blks_hit, s.shared_blks_read
+    FROM ${quoteIdent(schema)}.pg_stat_statements(false) s
     LEFT JOIN pg_database d ON d.oid = s.dbid
     LEFT JOIN pg_roles r ON r.oid = s.userid
     ORDER BY s.total_exec_time DESC
     LIMIT 15`,
+
+  // The function still reads every text to return a few, so this runs with work_mem raised for its own
+  // transaction only (SET LOCAL), and only when the top 15 gains a statement whose text isn't cached.
+  statementTexts: (schema) => `
+    SELECT s.dbid::text AS dbid, s.userid::text AS userid, s.queryid::text AS queryid, left(s.query, 1000) AS query
+    FROM ${quoteIdent(schema)}.pg_stat_statements(true) s
+    WHERE s.queryid = ANY($1::bigint[])`,
 };
+
+function quoteIdent(name) {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+// Room for the whole text file in memory: 8.8 MB of text in 4,900 entries spilled at work_mem = 12MB.
+const STATEMENT_TEXTS_WORK_MEM = '64MB';
+// Texts by dbid:userid:queryid for the statements now in the top 15 (null: PostgreSQL had no text for it).
+// A queryid's normalised text never changes, so a cached one is never stale.
+const statementTexts = new Map();
+const statementKey = (r) => `${r.dbid}:${r.userid}:${r.queryid}`;
+
+/** Top statements by total time, with their texts from the cache, or from one more query for new ones. */
+export async function topStatements(client, schema) {
+  const rows = (await client.query(SQL.statements(schema))).rows;
+  const missing = rows.filter((r) => !statementTexts.has(statementKey(r)));
+  if (missing.length) {
+    let found;
+    await client.query('BEGIN');
+    try {
+      await client.query(`SET LOCAL work_mem = '${STATEMENT_TEXTS_WORK_MEM}'`);
+      found = (await client.query(SQL.statementTexts(schema), [[...new Set(missing.map((r) => r.queryid))]])).rows;
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    }
+    for (const r of missing) statementTexts.set(statementKey(r), null);
+    for (const t of found) statementTexts.set(statementKey(t), t.query);
+  }
+  const current = new Set(rows.map(statementKey));
+  for (const key of statementTexts.keys()) if (!current.has(key)) statementTexts.delete(key);
+  return rows.map((r) => {
+    const { dbid, userid, ...rest } = r;
+    return { ...rest, query: statementTexts.get(statementKey(r)) ?? null };
+  });
+}
 
 /** Names of the PostgreSQL probe sections, in the order they run (check inputs first). */
 export const PG_SECTIONS = Object.freeze([
@@ -245,7 +294,7 @@ async function runSections(client, cfg, versionNum, result, started, brokenError
     ['statements', async () => {
       const schema = (await client.query(SQL.statementsSchema)).rows[0]?.nspname;
       if (!schema) return { available: false, reason: `pg_stat_statements is not installed in database "${cfg.pg.database}"` };
-      const rows = (await client.query(SQL.statements(schema))).rows.map(numericRow);
+      const rows = (await topStatements(client, schema)).map(numericRow);
       return { available: true, rows };
     }],
   ];

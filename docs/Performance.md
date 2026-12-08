@@ -107,6 +107,17 @@ dashboard page is now at the floor: one trip to read who's signed in, then one w
 - Dropbox held **1.6 GB** after the first full backup with production data (dumps plus the
   pgBackRest repository with its WAL).
 
+## 5. The health service's temporary files, 2026-12-08
+
+From 2026-12-07 22:23 UTC, Postgres logged a 10.6 MB temporary file every 30 s from `cx_monitor`. The
+health report's top-statements query read the `pg_stat_statements` view, which loads the text of every
+entry: 4,853 entries with 8.8 MB of text, three quarters of it AltEd's long ORM queries. That is more than
+`work_mem` (12MB), so each report spilled 120 files an hour, **1.27 GB an hour**, and 12 GB in the
+first 7.6 hours. The fix is in the health service only, with no server setting changed. It ranks with
+`pg_stat_statements(false)` (20 ms, in memory) and fetches the texts of statements new to the top 15
+under `SET LOCAL work_mem = '64MB'` (78 ms). See `stack/health/README.md`. `pg_stat_database.temp_files`
+for the `postgres` database is the counter to watch.
+
 ## How to re-measure
 
 - **From the app:** restore AltEd's probe (`git show a246fa7`), deploy, open

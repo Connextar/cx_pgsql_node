@@ -29,6 +29,12 @@ bind-parameter values or secrets** (see [What is never exposed](#what-is-never-e
   `application/json; charset=utf-8`, metrics are `text/plain; version=0.0.4; charset=utf-8`.
 - The report is computed at most once every `CACHE_SECONDS`; concurrent requests share the one computation in
   flight, so a burst of requests never multiplies the load on PostgreSQL.
+- The report runs on every Docker health check (every 30 s), so it stays cheap. The top statements are ranked with
+  `pg_stat_statements(false)` (counters only). Their texts are cached by query id and fetched only for statements
+  new to the top 15, in a transaction with `SET LOCAL work_mem = '64MB'`. Reading the view itself loads every
+  stored text, and once AltEd's ORM queries came to 8.8 MB that spilled a 10 MB temporary file on every report
+  (2026-12-07/08). The pool keeps idle sessions for 120 s, so the probe reuses one session instead of logging
+  in every 30 s.
 - One log line per request (`<time> http GET /status 200 12.3ms` — the path only, never the query string or
   headers). A probe error is logged once when it starts or changes and once when it clears, not on every request.
 
