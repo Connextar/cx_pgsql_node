@@ -77,6 +77,13 @@ services:
       - ./logs/pgbouncer:/var/log/pgbouncer
     ports:
       - "${PGBOUNCER_BIND}:${PGBOUNCER_PUBLIC_PORT}:6432"
+    # Every client and server connection is an open file. Docker's default soft limit (1024) sat below
+    # max_client_conn (2000), so on 2026-12-08 a crawler burst made accept() fail with "Too many open files"
+    # and Quickie got ~16 s of connect timeouts. 65536 leaves room for max_client_conn plus the server side.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -p 6432 -U cx_monitor -d pgbouncer"]
       interval: 10s
