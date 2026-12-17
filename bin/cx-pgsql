@@ -121,6 +121,63 @@ _db_find() { # load one database's settings into this shell
   IFS='|' read -r DB_NAME DB_USER DB_SECRET DB_PGBOUNCER DB_READONLY_USER <<<"$line"
 }
 
+# Run a Postgres client against an import's source. Its URL (with the password) is the first line of stdin.
+# pg_dump refuses a server newer than itself, so a newer source gets that version's own client, in a
+# throwaway container on Postgres's network.
+_db_src() { # <source major> <url> <command...>; the command reads the URL as $url
+  local major=$1 url=$2 cmd=$3 ours
+  ours=$(pg_value "SELECT current_setting('server_version_num')::int / 10000")
+  # verify-full needs a CA file: libpq looks for ~/.postgresql/root.crt, which no container has.
+  if [[ "$url" == *sslmode=verify-* && "$url" != *sslrootcert=* ]]; then
+    url+="&sslrootcert=/etc/ssl/certs/ca-certificates.crt"
+  fi
+  if ((major > ours)); then
+    printf '%s\n' "$url" | docker run --rm -i --network "container:$PG_CONTAINER" \
+      -v /etc/ssl/certs:/etc/ssl/certs:ro "postgres:$major-alpine" sh -c "IFS= read -r url; $cmd"
+  else
+    printf '%s\n' "$url" | docker exec -i -u postgres "$PG_CONTAINER" sh -c "IFS= read -r url; $cmd"
+  fi
+}
+
+# Copy a source database into $DB_NAME: a plain dump straight into psql, nothing written to disk, in one
+# transaction, so a failed import leaves the database empty.
+_db_copy_from() {
+  local src=$1 major
+  major=$(_db_src 0 "$src" 'psql -XAtc "SHOW server_version_num" "$url"') || die "Can't connect to the source."
+  major=$((major / 10000))
+  info "The source is Postgres $major"
+  # The filter (outside table data only) drops Neon's own column option, which no other Postgres accepts.
+  # psql commits at end of input, so a dump cut short must end in an error, not in a half-filled database.
+  _db_src "$major" "$src" 'pg_dump --no-owner --no-acl "$url"' | awk '
+    copying { print; if ($0 == "\\.") copying = 0; next }
+    /^COPY .* FROM stdin;$/ { copying = 1 }
+    /^ALTER TABLE .* SET \(pg_attver=[^)]*\);$/ { next }
+    /^-- PostgreSQL database dump complete$/ { complete = 1 }
+    { print }
+    END {
+      if (copying) print "\\."
+      if (!complete) print "DO $$ BEGIN RAISE EXCEPTION \047the dump was cut short\047; END $$;"
+    }
+  ' | docker exec -i -u postgres "$PG_CONTAINER" \
+    psql -Xq -v ON_ERROR_STOP=1 --single-transaction -d "$DB_NAME" -c "SET ROLE $DB_USER" -f - >/dev/null ||
+    die "The import failed; $DB_NAME was left as it was before the copy."
+  SRC_MAJOR=$major
+}
+
+# Compare every table's exact row count with the source's.
+_db_compare_counts() {
+  local src=$1 sql theirs ours
+  sql="SELECT format('%I.%I', schemaname, tablename) || ' ' || (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM %I.%I', schemaname, tablename), false, true, '')))[1] FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') ORDER BY 1"
+  theirs=$(_db_src "$SRC_MAJOR" "$src" "psql -XAtc \"$sql\" \"\$url\"" | LC_ALL=C sort) || { warn "Couldn't count the source's rows."; return 0; }
+  ours=$(docker exec -u postgres "$PG_CONTAINER" psql -XAtc "$sql" -d "$DB_NAME" | LC_ALL=C sort)
+  if [[ "$theirs" == "$ours" ]]; then
+    ok "Every table has the same number of rows as the source ($(wc -l <<<"$ours" | tr -d ' ') tables)"
+  else
+    warn "Row counts differ (< source, > here): written to since the copy began, or a bad copy:"
+    diff <(printf '%s\n' "$theirs") <(printf '%s\n' "$ours") || true
+  fi
+}
+
 cmd_db() {
   local sub=${1:-list}
   shift || true
@@ -197,13 +254,10 @@ cmd_db() {
         "$PROJECT_DIR/setup.sh" apply databases >/dev/null
       fi
       info "Copying into $DB_NAME (objects owned by $DB_USER)"
-      # pg_dump from the source, straight into pg_restore: nothing is written to disk.
-      printf '%s' "$src" | docker exec -i -u postgres "$PG_CONTAINER" sh -c '
-        set -e; url=$(cat)
-        pg_dump -Fc --no-owner --no-acl "$url" | pg_restore --no-owner --no-acl --exit-on-error --role="$1" -d "$2"
-      ' sh "$DB_USER" "$DB_NAME"
+      _db_copy_from "$src"
       pg_value "ANALYZE" -d "$DB_NAME" >/dev/null
       info "Now in $DB_NAME: $(pg_value "SELECT count(*) || ' tables, ' || coalesce(sum(n_live_tup), 0) || ' rows' FROM pg_stat_user_tables" -d "$DB_NAME")"
+      _db_compare_counts "$src"
       ok "Imported. Point the app at: cx-pgsql db url $DB_NAME --show-password"
       ;;
     drop)

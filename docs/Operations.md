@@ -204,7 +204,10 @@ bin/remote.sh cx objects status                     # Garage's nodes, layout and
    bin/remote.sh ssh
    sudo cx-pgsql db import alted      # paste the Neon URL when asked
    ```
-   It runs `pg_dump | pg_restore` with every object owned by `alted`, `_prisma_migrations` included.
+   Every object ends up owned by `alted`, `_prisma_migrations` included. The copy is one transaction (a
+   failed one leaves the database empty), then each table's row count is compared with the source's. A
+   source on a newer Postgres than ours (CX Support's Neon ran 18) is dumped with its own version's client,
+   and Neon's `pg_attver` column options, which no other Postgres accepts, are dropped.
 4. In Vercel (Production) and in `.env.local`, set from `cx-pgsql db url alted --show-password`:
    - `DATABASE_URL` = the pooled URL
    - `DATABASE_DIRECT_URL` = the session URL
